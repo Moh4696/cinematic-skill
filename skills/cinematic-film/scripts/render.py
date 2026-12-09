@@ -21,6 +21,8 @@ import pathlib
 import subprocess
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -71,16 +73,25 @@ def encoder_args(w, crf):
 
 def worker(args):
     project, size, f0, f1, out, crf = args
-    film, r, _ = make(project, size)
-    ff = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{r.W}x{r.H}",
-                           "-r", str(film.fps), "-i", "-", *encoder_args(r.W, crf), str(out)], stdin=subprocess.PIPE)
-    t0 = time.time()
-    for n in range(f0, f1):
-        ff.stdin.write(r.frame(n).tobytes())
-    ff.stdin.close()
-    if ff.wait() != 0:
-        raise RuntimeError(f"ffmpeg failed for chunk {out}")
-    return f0, f1, time.time() - t0
+    ff = None
+    try:
+        film, r, _ = make(project, size)
+        ff = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{r.W}x{r.H}",
+                               "-r", str(film.fps), "-i", "-", *encoder_args(r.W, crf), str(out)], stdin=subprocess.PIPE)
+        t0 = time.time()
+        for n in range(f0, f1):
+            ff.stdin.write(r.frame(n).tobytes())
+        ff.stdin.close()
+        if ff.wait() != 0:
+            raise RuntimeError(f"ffmpeg failed for chunk {out}")
+        return f0, f1, time.time() - t0
+    except SystemExit as e:
+        # the engine reports a missing asset with SystemExit; a SystemExit in a pool worker exits the
+        # process without telling the pool, which then waits for that chunk forever
+        raise RuntimeError(str(e)) from None
+    finally:
+        if ff is not None and ff.poll() is None and ff.returncode is None:
+            ff.kill()
 
 
 def main():
@@ -147,9 +158,14 @@ def main():
     jobs = [(str(proj), a.size, bounds[i], bounds[i + 1], work / f"c{i:03d}.mp4", a.crf) for i in range(k)]
     print(f"rendering {n} frames ({n / fps:.1f}s) at {a.size} on {k} workers")
     t0 = time.time()
-    with mp.get_context("spawn").Pool(k) as pool:
-        for b0, b1, dt in pool.imap_unordered(worker, jobs):
-            print(f"  frames {b0}-{b1}: {dt:.0f}s ({(b1 - b0) / dt:.1f} fps/worker)", flush=True)
+    try:
+        with ProcessPoolExecutor(max_workers=k, mp_context=mp.get_context("spawn")) as pool:
+            futures = [pool.submit(worker, j) for j in jobs]
+            for fu in as_completed(futures):
+                b0, b1, dt = fu.result()
+                print(f"  frames {b0}-{b1}: {dt:.0f}s ({(b1 - b0) / dt:.1f} fps/worker)", flush=True)
+    except (BrokenProcessPool, RuntimeError) as e:
+        sys.exit(f"render failed: {e}")
     lst = work / "list.txt"
     lst.write_text("".join(f"file '{j[4].resolve()}'\n" for j in jobs))
     out = pathlib.Path(a.out)
